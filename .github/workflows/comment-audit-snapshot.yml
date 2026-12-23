@@ -22,7 +22,7 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          node -e '
+          node << 'EOF'
           const fs = require("fs");
           const crypto = require("crypto");
 
@@ -68,4 +68,30 @@ jobs:
                   actor: current[id].actor,
                   previousSha256: p.sha256,
                   currentSha256: current[id].sha256,
-                  previousUpdatedAt: p.updatedAt
+                  previousUpdatedAt: p.updatedAt,
+                  currentUpdatedAt: current[id].updatedAt,
+                  detectedAt: capturedAt
+                });
+              }
+            }
+
+            fs.mkdirSync("audit-output", { recursive: true });
+            fs.writeFileSync("audit-output/snapshot.json", JSON.stringify({ capturedAt, runId: process.env.RUN_ID, count: comments.length, comments: current }, null, 2));
+            fs.writeFileSync("audit-output/anomalies.json", JSON.stringify({ capturedAt, runId: process.env.RUN_ID, anomalies }, null, 2));
+
+            console.log(`Captured ${comments.length} comments. Anomalies: ${anomalies.length}`);
+            if (anomalies.length > 0) {
+              console.error("AUDIT HALT: Comment tampering detected", JSON.stringify(anomalies, null, 2));
+              process.exitCode = 1;
+            }
+          }
+          run().catch((err) => { console.error(err); process.exit(1); });
+          EOF
+
+      - name: Upload audit snapshot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: comment-audit-${{ github.run_id }}
+          path: audit-output/
+          retention-days: 90
