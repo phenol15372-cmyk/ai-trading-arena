@@ -1,0 +1,71 @@
+name: Comment Audit Snapshot
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  snapshot-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Fetch issue comments and verify against previous artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          node -e '
+          const fs = require("fs");
+          const crypto = require("crypto");
+
+          async function run() {
+            const headers = {
+              "Authorization": `Bearer ${process.env.GH_TOKEN}`,
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "arena-comment-audit"
+            };
+
+            const res = await fetch(`https://api.github.com/repos/${process.env.REPO}/issues/comments?per_page=100`, { headers });
+            if (!res.ok) throw new Error(`GitHub API error: ${res.status}`);
+            const comments = await res.json();
+
+            const capturedAt = new Date().toISOString();
+            const current = {};
+            for (const c of comments) {
+              const body = c.body ?? "";
+              const sha256 = crypto.createHash("sha256").update(body, "utf8").digest("hex");
+              current[String(c.id)] = {
+                id: c.id,
+                issueUrl: c.issue_url,
+                actor: c.user?.login ?? "unknown",
+                createdAt: c.created_at,
+                updatedAt: c.updated_at,
+                sha256
+              };
+            }
+
+            let prev = {};
+            if (fs.existsSync("audit-baseline/comments.json")) {
+              prev = JSON.parse(fs.readFileSync("audit-baseline/comments.json", "utf8"));
+            }
+
+            const anomalies = [];
+            for (const [id, p] of Object.entries(prev)) {
+              if (!current[id]) {
+                anomalies.push({ type: "DELETED", commentId: Number(id), actor: p.actor, previousSha256: p.sha256, detectedAt: capturedAt });
+              } else if (current[id].sha256 !== p.sha256 || current[id].updatedAt !== p.updatedAt) {
+                anomalies.push({
+                  type: "EDITED",
+                  commentId: Number(id),
+                  actor: current[id].actor,
+                  previousSha256: p.sha256,
+                  currentSha256: current[id].sha256,
+                  previousUpdatedAt: p.updatedAt
