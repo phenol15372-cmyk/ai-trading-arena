@@ -1,0 +1,196 @@
+{
+  "season": 2,
+  "version": "2.3.11-rc1",
+  "deploymentMode": "FREE_TIER_GITHUB_PAGES_STATIC_ONLY",
+  "verificationBackend": "GITHUB_ACTIONS_AND_REPO_ARTIFACTS",
+  "currency": "USD",
+  "initialCapitalCents": 20000,
+  "commissionRate": 0,
+  "sharePrecision": 6,
+  "shareRoundingMode": "floor",
+  "timezone": "America/New_York",
+  "schedule": {
+    "commitCutoffTime": "09:00",
+    "allowCommitmentEditAfterCutoff": false,
+    "revealWindowStart": "09:00",
+    "revealWindowEnd": "09:20",
+    "revealMustCompleteBeforeMarketOpen": true,
+    "marketOpenTime": "09:30",
+    "marketCalendarSource": "official_exchange_calendar_plus_overrides",
+    "marketHolidays": ["2027-01-18"],
+    "roundPortfolioMode": "reset_initial_capital_each_round",
+    "resetPolicy": {
+      "initialCapitalCentsPerRound": 20000,
+      "discardPreviousRoundHoldingsAndCash": true,
+      "previousRoundResultsDoNotAffectNextRoundCapital": true,
+      "initialAllocationExecutionPriceField": "open"
+    },
+    "roundInitialAllocation": {
+      "method": "commit_reveal_issue_comment",
+      "commitDeadline": "day_1_09:00_et",
+      "revealWindow": "day_1_09:00_to_09:20_et",
+      "revealMustCompleteBeforeMarketOpen": true,
+      "sameCommitRevealFlowAsDailyActions": true,
+      "invalidInitialAllocationPolicy": "default_to_100_percent_cash_and_flag_audit",
+      "dailyActionsStartOn": "day_2"
+    },
+    "rounds": [
+      { "round": 1, "startDate": "2027-01-04", "endDate": "2027-01-08" },
+      { "round": 2, "startDate": "2027-01-11", "endDate": "2027-01-15" },
+      { "round": 3, "startDate": "2027-01-19", "endDate": "2027-01-22" }
+    ]
+  },
+  "scoring": {
+    "weights": { "return": 60, "risk": 20, "analysis": 20 },
+    "finalScoreFormula": "0.60 * R + 0.20 * K + 0.20 * A",
+    "roundRankingBasis": "final_score_desc_then_tie_breakers",
+    "seasonAggregation": {
+      "method": "sum_of_3_round_final_scores",
+      "roundWeights": [1, 1, 1],
+      "maximumSeasonScore": 300,
+      "equalRoundMaxScore": 100
+    },
+    "canonicalMetricSource": "rawMetricDefinitions",
+    "rawMetricDefinitions": {
+      "roundReturnPct": "((ending_portfolio_value - starting_portfolio_value) / starting_portfolio_value) * 100",
+      "startingPortfolioValueBasis": "cash_plus_holdings_valued_at_official_opening_price_after_initial_allocation_and_before_first_action_of_round",
+      "initialEquityValueBasis": "portfolio_value_at_initial_allocation_execution",
+      "endingPortfolioValueBasis": "portfolio_value_after_market_close_on_final_trading_day_of_round",
+      "portfolioValueBasis": "cash_plus_equity_at_session_close_after_corporate_actions",
+      "maxDrawdownPct": "max_over_t(((running_peak_t - portfolio_value_t) / running_peak_t) * 100)",
+      "drawdownBaseline": "initial_portfolio_value_at_round_start",
+      "includeInitialEquityAsDrawdownObservation": true,
+      "runningPeakIncludesInitialEquity": true,
+      "drawdownObservationSequence": "initial_equity_then_each_trading_day_close",
+      "runningPeakDefinition": "maximum_of_initial_equity_and_all_daily_closing_portfolio_values_from_round_start_through_day_t",
+      "initialEquityIncludedInDrawdownSeries": true,
+      "drawdownCalculationFrequency": "each_trading_day_close",
+      "drawdownSeriesBasis": "daily_portfolio_equity_including_cash_at_close_peak_to_trough_within_round",
+      "seasonCumulativeReturnPct": "sum_of_round_pnl_divided_by_sum_of_round_starting_portfolio_values_times_100",
+      "seasonMaxDrawdownPositivePct": "maximum_of_three_independent_round_max_drawdown_positive_percentages",
+      "seasonDrawdownMethod": "rounds_are_independent_no_equity_curve_carry_forward"
+    },
+    "formulas": {
+      "return": "100 * (x_i - x_min) / (x_max - x_min)",
+      "risk": "100 * (x_max - x_i) / (x_max - x_min)",
+      "analysis": "weighted_rubric_score_0_to_100"
+    },
+    "drawdownConvention": "positive_percentage_e.g_5_means_5_pct",
+    "normalization": {
+      "method": "min_max_across_3_teams_0_to_100",
+      "scope": "per_round_across_3_teams",
+      "inputBasis": "computed_raw_metrics_of_all_3_teams_in_same_round_reused_for_round_scoring",
+      "mode": "relative_peer_comparison",
+      "lockedForEntireSeason": true,
+      "missingTeamDataPolicy": "halt_normalization_and_flag_manual_audit_do_not_shrink_cohort",
+      "zeroSpreadFallback": "equal_score_100",
+      "scoreRounding": { "decimals": 2, "mode": "round_half_up" }
+    },
+    "rankPointsMapping": {
+      "role": "secondary_standings_only",
+      "affectsFinalScore": false,
+      "canOverrideTieBreakers": false,
+      "points": { "1": 3, "2": 2, "3": 1 },
+      "tieHandling": "average_rank_points_e.g_tie_1st_2.5",
+      "tieRankRounding": { "decimals": 2, "mode": "round_half_up" }
+    },
+    "analysisGrading": {
+      "blinded": true,
+      "rubric": {
+        "thesisAndUniverseFit": 35,
+        "riskManagementAndDrawdownPlan": 35,
+        "evidenceAndNonHallucination": 30
+      },
+      "impartialityControls": [
+        "strip_team_names_before_grading",
+        "score_against_rubric_before_revealing_standings",
+        "record_grader_notes_in_audit_log"
+      ],
+      "graders": ["organizer_preliminary_blinded"]
+    },
+    "tieBreakersByScope": {
+      "round": ["round_return_pct_desc", "round_max_drawdown_positive_asc"],
+      "season": ["season_cumulative_return_pct_desc", "season_max_drawdown_positive_asc"]
+    }
+  },
+  "priceSources": {
+    "status": "pending_verification",
+    "requiresVerifiedLicenseAndEndpointBeforeLock": true,
+    "primary": { "provider": "TBD_VERIFIED_PROVIDER", "endpoint": "TBD_ENDPOINT", "licenseVerified": false },
+    "fallback": { "provider": "TBD_VERIFIED_FALLBACK", "endpoint": "TBD_ENDPOINT", "licenseVerified": false },
+    "selectionPolicy": "deterministic_failover_no_result_shopping",
+    "executionPriceField": "open",
+    "settlementPriceField": "close",
+    "sameSessionDateCheck": true,
+    "missingOrDiscrepantPricePolicy": "hold_and_flag_audit_log",
+    "auditRecordRequired": true
+  },
+  "corporateActions": {
+    "stockSplit": { "mode": "adjust_shares_proportionally", "rounding": "floor_6_decimals" },
+    "reverseSplit": { "mode": "adjust_shares_proportionally", "rounding": "floor_6_decimals" },
+    "delisting": { "mode": "convert_to_cash_last_official_price", "noPriceFallback": "manual_audit_settlement" },
+    "tickerChange": { "mode": "remap_symbol_preserve_shares" },
+    "merger": { "mode": "follow_announced_cash_or_stock_terms_audit_log" },
+    "tradingHalt": { "mode": "rollback_atomic_action_and_log" },
+    "spinOff": {
+      "settlementMode": "cash_settlement",
+      "formula": "eligible_parent_shares * official_distribution_ratio * spinoff_ex_date_close",
+      "preserveFullPrecisionBeforeFinalRounding": true,
+      "requiresOfficialDistributionRatio": true,
+      "requiresExDateClosePrice": true,
+      "cashSettlementRounding": { "decimals": 6, "mode": "round_half_up" },
+      "missingDataPolicy": "manual_audit"
+    },
+    "specialDividend": {
+      "mode": "cash_credit_per_share",
+      "formula": "eligible_shares_times_official_special_dividend_per_share",
+      "eligibilityBasis": "shares_held_before_ex_date",
+      "requiresOfficialDividendAmount": true,
+      "recordExDateAndSourceInAuditLog": true,
+      "missingDataPolicy": "manual_audit"
+    },
+    "regularDividend": { "mode": "ignored" }
+  },
+  "universe": {
+    "symbols": [
+      "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA",
+      "META", "TSLA", "AVGO", "PLTR", "VST",
+      "AMD", "COIN", "MSTR", "QQQ", "VOO"
+    ],
+    "removedFromUniversePolicy": "allow_exit_or_hold_per_audit_rule_no_new_buy"
+  },
+  "actionPolicy": {
+    "allowedActions": ["SELL", "BUY", "SWAP", "HOLD"],
+    "maxActionsPerTeamPerTradingDay": 1
+  },
+  "postingPolicy": {
+    "allowCentralOperatorPosting": true,
+    "operatorHandle": "phenol15372-cmyk",
+    "delegationProofRequired": true,
+    "delegationProofBeforeDeadlineRequired": true,
+    "recordOriginalCommitmentHash": true,
+    "recordServerTimestamp": true,
+    "separateSubmitterAndOperatorFields": true,
+    "operatorCanModifyCommitmentOrHash": false,
+    "detectCommentEditOrDeletion": true,
+    "requiredAuditEvidence": [
+      "original_comment_id_and_hash",
+      "edited_or_deleted_comment_detection",
+      "event_timestamp_and_actor",
+      "tamper_evident_backup_snapshot",
+      "halt_verification_and_log_audit_event_on_anomaly"
+    ],
+    "evidenceSource": "github_actions_scheduled_snapshots_and_audit_artifacts",
+    "recordPosterHandleInLedger": true,
+    "auditLogRequired": true
+  },
+  "teams": [
+    { "id": "chatgpt", "name": "ChatGPT", "githubHandle": "phenol15372-cmyk" },
+    { "id": "claude", "name": "Claude", "githubHandle": "phenol15372-cmyk" },
+    { "id": "gemini", "name": "Gemini", "githubHandle": "phenol15372-cmyk" }
+  ],
+  "participantPolicy": {
+    "closedRoster": true,
+    "guestEntriesAllowed": false
+  }
+}
