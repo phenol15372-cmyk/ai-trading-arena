@@ -12,7 +12,7 @@ on:
           - sample3
           - full15
       expected_session_date:
-        description: "Optional YYYY-MM-DD expected trading date"
+        description: "Required for full15; optional for sample3 (YYYY-MM-DD)"
         required: false
         default: ""
         type: string
@@ -91,7 +91,7 @@ jobs:
               for (const v of secretVariants) {
                 if (out.includes(v)) out = out.split(v).join("[REDACTED]");
               }
-              out = out.replace(/([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|token)=)[^&\s"]+/gi, "$1[REDACTED]");
+              out = out.replace(/([?&](?:x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|token)=)[^&\s"]+/gi, "$1[REDACTED]");
               out = out.replace(/(Bearer\s+)[A-Za-z0-9._\-~+/=]+/gi, "$1[REDACTED]");
               out = out.replace(/("(?:api[_-]?key|apikey|x-api-key|authorization|proxy-authorization|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret|password)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2");
               return out;
@@ -170,4 +170,455 @@ jobs:
               );
             }
 
-            function classifyResponse
+            function classifyResponse({ httpStatus, data, parseError, networkError }) {
+              if (networkError) {
+                return { status: "NETWORK_ERROR", retryable: true, message: networkError };
+              }
+              if (httpStatus < 200 || httpStatus >= 300) {
+                const retryable =
+                  httpStatus === 408 ||
+                  httpStatus === 425 ||
+                  httpStatus === 429 ||
+                  httpStatus >= 500;
+                return {
+                  status: "HTTP_ERROR",
+                  retryable,
+                  message: `HTTP ${httpStatus}`
+                };
+              }
+              if (parseError) {
+                return { status: "INVALID_RESPONSE", retryable: false, message: "JSON parsing failed" };
+              }
+              if (!data || typeof data !== "object" || Array.isArray(data)) {
+                return { status: "INVALID_RESPONSE", retryable: false, message: "Payload is not a JSON object" };
+              }
+
+              const apiMsg = data.Note || data.Information || data["Error Message"];
+              if (apiMsg) {
+                return {
+                  status: "API_ERROR",
+                  retryable: isTransientApiMessage(apiMsg),
+                  message: redactString(apiMsg)
+                };
+              }
+
+              const series = data["Time Series (Daily)"];
+              if (!series || typeof series !== "object" || Array.isArray(series)) {
+                return { status: "MISSING_DATA", retryable: true, message: "Time Series (Daily) field missing" };
+              }
+
+              const dates = Object.keys(series).sort().reverse();
+              if (dates.length === 0) {
+                return { status: "MISSING_DATA", retryable: true, message: "Time Series (Daily) object is empty" };
+              }
+
+              const latestDate = dates[0];
+              if (!isValidDate(latestDate)) {
+                return {
+                  status: "INVALID_RESPONSE",
+                  retryable: false,
+                  message: `Invalid session date: ${redactString(latestDate)}`
+                };
+              }
+
+              const bar = series[latestDate];
+              const rawOpen = bar?.["1. open"];
+              const rawHigh = bar?.["2. high"];
+              const rawLow = bar?.["3. low"];
+              const rawClose = bar?.["4. close"];
+              const rawVolume = bar?.["5. volume"];
+
+              if (
+                !bar ||
+                !isValidNumericField(rawOpen) ||
+                !isValidNumericField(rawClose) ||
+                Number(rawOpen) <= 0 ||
+                Number(rawClose) <= 0
+              ) {
+                return {
+                  status: "MISSING_DATA",
+                  retryable: false,
+                  sessionDate: latestDate,
+                  message: "Open or Close value missing or invalid (<= 0)"
+                };
+              }
+
+              const openNum = Number(rawOpen);
+              const closeNum = Number(rawClose);
+
+              if (
+                !isValidNumericField(rawHigh) ||
+                !isValidNumericField(rawLow) ||
+                !isValidNumericField(rawVolume)
+              ) {
+                return {
+                  status: "INVALID_RESPONSE",
+                  retryable: false,
+                  sessionDate: latestDate,
+                  message: "High, Low, or Volume field missing or non-decimal"
+                };
+              }
+
+              const highNum = Number(rawHigh);
+              const lowNum = Number(rawLow);
+              const volumeNum = Number(rawVolume);
+
+              if (
+                !Number.isSafeInteger(volumeNum) ||
+                volumeNum < 0 ||
+                highNum <= 0 ||
+                lowNum <= 0 ||
+                highNum < lowNum ||
+                highNum < openNum ||
+                highNum < closeNum ||
+                lowNum > openNum ||
+                lowNum > closeNum
+              ) {
+                return {
+                  status: "INVALID_RESPONSE",
+                  retryable: false,
+                  sessionDate: latestDate,
+                  message: "OHLCV consistency validation failed"
+                };
+              }
+
+              return {
+                status: "PASS",
+                retryable: false,
+                sessionDate: latestDate,
+                open: rawOpen,
+                high: rawHigh,
+                low: rawLow,
+                close: rawClose,
+                volume: rawVolume
+              };
+            }
+
+            async function main() {
+              const apiKey = normalizedApiKey;
+              if (!apiKey) {
+                console.error("Missing ALPHAVANTAGE_API_KEY secret");
+                process.exitCode = 1;
+                return;
+              }
+
+              const batchMode = process.env.BATCH_MODE;
+              if (!["sample3", "full15"].includes(batchMode)) {
+                console.error(`Invalid BATCH_MODE: ${redactString(batchMode)}`);
+                process.exitCode = 1;
+                return;
+              }
+
+              const expectedDateRaw = (process.env.EXPECTED_SESSION_DATE || "").trim();
+              if (expectedDateRaw && !isValidDate(expectedDateRaw)) {
+                console.error(`Invalid EXPECTED_SESSION_DATE: ${redactString(expectedDateRaw)}`);
+                process.exitCode = 1;
+                return;
+              }
+              const expectedDate = expectedDateRaw || null;
+
+              const configPath = "arena/config/season2.config.json";
+              let universe;
+              let configVersion = null;
+              let configSha256 = null;
+
+              try {
+                const rawCfgBuf = fs.readFileSync(configPath);
+                configSha256 = crypto.createHash("sha256").update(rawCfgBuf).digest("hex");
+                const cfg = JSON.parse(rawCfgBuf.toString("utf8"));
+                configVersion = cfg.version ?? cfg.configVersion ?? cfg.schemaVersion ?? null;
+
+                const cand = cfg.universe?.symbols;
+                if (!Array.isArray(cand) || cand.length === 0) {
+                  throw new Error("cfg.universe.symbols must be a non-empty array");
+                }
+                if (!cand.every((s) => typeof s === "string" && s.trim().length > 0)) {
+                  throw new Error("cfg.universe.symbols contains non-string or empty symbol");
+                }
+                const normalized = cand.map((s) => s.trim().toUpperCase());
+                if (new Set(normalized).size !== normalized.length) {
+                  throw new Error("cfg.universe.symbols contains duplicate symbols");
+                }
+                if (normalized.length !== EXPECTED_UNIVERSE.length) {
+                  throw new Error(`Expected ${EXPECTED_UNIVERSE.length} symbols in cfg.universe.symbols, got ${normalized.length}`);
+                }
+                const matchesExpected = EXPECTED_UNIVERSE.every((sym, idx) => normalized[idx] === sym);
+                if (!matchesExpected) {
+                  throw new Error("cfg.universe.symbols does not match expected Season 2 universe or order");
+                }
+                universe = normalized;
+              } catch (err) {
+                console.error(`Config Universe validation failed (${configPath}): ${redactString(err?.message || String(err))}`);
+                process.exitCode = 1;
+                return;
+              }
+
+              const symbols = batchMode === "sample3" ? universe.slice(0, 3) : universe;
+
+              const REQUEST_TIMEOUT_MS = 20000;
+              const MAX_RETRIES = 2;
+              const BACKOFF_MS = [15000, 30000];
+
+              const results = [];
+              const rawResponses = {
+                _meta: {
+                  startedAt: new Date().toISOString(),
+                  configPath,
+                  configVersion,
+                  configSha256,
+                  batchMode,
+                  universeCount: universe.length,
+                  symbolsChecked: [],
+                  symbolsRequested: symbols,
+                  payloadType: "redacted_parsed_or_safe_text",
+                  isByteIdenticalHttpRaw: false,
+                  processingCompleted: false,
+                  batchVerificationPassed: false,
+                  gateCEligible: false,
+                  verificationPassed: false
+                },
+                symbols: {}
+              };
+
+              writeAtomic("price-raw-responses.json", JSON.stringify(rawResponses, null, 2));
+
+              for (let i = 0; i < symbols.length; i++) {
+                const sym = symbols[i];
+                const url = buildAlphaVantageUrl(sym, apiKey);
+                const attempts = [];
+                let finalCls = null;
+
+                for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+                  let httpStatus = null;
+                  let rawText = "";
+                  let data = null;
+                  let parseError = null;
+                  let networkError = null;
+
+                  const controller = new AbortController();
+                  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+                  try {
+                    const res = await fetch(url.toString(), { signal: controller.signal });
+                    httpStatus = res.status;
+                    rawText = await res.text();
+                    try {
+                      data = JSON.parse(rawText);
+                    } catch (_) {
+                      parseError = "JSON parsing failed";
+                    }
+                  } catch (err) {
+                    const safeErr = redactString(err?.message || String(err));
+                    networkError = err?.name === "AbortError"
+                      ? `Request timeout after ${REQUEST_TIMEOUT_MS}ms`
+                      : `Network error: ${safeErr}`;
+                  } finally {
+                    clearTimeout(timer);
+                  }
+
+                  const keys = data && typeof data === "object" && !Array.isArray(data) ? Object.keys(data) : [];
+                  const cls = classifyResponse({ httpStatus, data, parseError, networkError });
+                  const safePayload = buildSafeAuditPayload({ data, rawText });
+
+                  attempts.push({
+                    attempt: attempt + 1,
+                    httpStatus,
+                    responseKeys: keys,
+                    status: cls.status,
+                    retryable: cls.retryable,
+                    message: cls.message ? redactString(cls.message) : null,
+                    payload: safePayload
+                  });
+
+                  finalCls = cls;
+                  if (cls.status === "PASS" || !cls.retryable || attempt === MAX_RETRIES) {
+                    break;
+                  }
+                  await delay(BACKOFF_MS[attempt] || 30000);
+                }
+
+                rawResponses.symbols[sym] = {
+                  finalStatus: finalCls.status,
+                  retryCount: attempts.length - 1,
+                  attempts
+                };
+                writeAtomic("price-raw-responses.json", JSON.stringify(rawResponses, null, 2));
+
+                if (finalCls.status === "PASS") {
+                  results.push({
+                    symbol: sym,
+                    status: "PASS",
+                    retryCount: attempts.length - 1,
+                    sessionDate: finalCls.sessionDate,
+                    open: finalCls.open,
+                    high: finalCls.high,
+                    low: finalCls.low,
+                    close: finalCls.close,
+                    volume: finalCls.volume
+                  });
+                } else {
+                  results.push({
+                    symbol: sym,
+                    status: finalCls.status,
+                    retryCount: attempts.length - 1,
+                    ...(finalCls.sessionDate ? { sessionDate: finalCls.sessionDate } : {}),
+                    message: redactString(finalCls.message)
+                  });
+                }
+
+                if (i < symbols.length - 1) await delay(15000);
+              }
+
+              const passResults = results.filter((r) => r.status === "PASS");
+              const passCount = passResults.length;
+              const dates = [...new Set(passResults.map((r) => r.sessionDate))];
+
+              const coverageCheck = passCount === symbols.length;
+              const sessionDateConsistent = passCount > 0 && dates.length === 1;
+              const dataConsistencyPassed = coverageCheck && sessionDateConsistent;
+
+              const sessionDateReferenceStatus = expectedDate ? "CONFIGURED" : "UNCONFIGURED";
+              const expectedSessionDatePassed = expectedDate
+                ? dataConsistencyPassed && dates[0] === expectedDate
+                : false;
+              const expectedSessionDateCheck = expectedDate ? expectedSessionDatePassed : null;
+              const expectedSessionDateStatus = expectedDate
+                ? (expectedSessionDatePassed ? "PASS" : "FAIL")
+                : "NOT_CONFIGURED";
+
+              const batchVerificationPassed = expectedDate
+                ? dataConsistencyPassed && expectedSessionDatePassed
+                : dataConsistencyPassed;
+
+              const isFull15Universe =
+                batchMode === "full15" &&
+                universe.length === EXPECTED_UNIVERSE.length &&
+                symbols.length === EXPECTED_UNIVERSE.length;
+
+              const gateCEligible =
+                isFull15Universe &&
+                dataConsistencyPassed &&
+                Boolean(expectedDate) &&
+                expectedSessionDatePassed;
+
+              const verificationPassed = gateCEligible;
+
+              const checkedSymbols = Object.keys(rawResponses.symbols);
+              rawResponses._meta.symbolsChecked = checkedSymbols;
+
+              rawResponses._meta.processingCompleted = true;
+              rawResponses._meta.batchVerificationPassed = batchVerificationPassed;
+              rawResponses._meta.gateCEligible = gateCEligible;
+              rawResponses._meta.verificationPassed = verificationPassed;
+              rawResponses._meta.finishedAt = new Date().toISOString();
+              writeAtomic("price-raw-responses.json", JSON.stringify(rawResponses, null, 2));
+
+              const rawHash = crypto.createHash("sha256").update(fs.readFileSync("price-raw-responses.json")).digest("hex");
+
+              const report = {
+                verifiedAt: new Date().toISOString(),
+                provider: "Alpha Vantage",
+                endpoint: "TIME_SERIES_DAILY",
+                configPath,
+                configVersion,
+                configSha256,
+                universeCount: universe.length,
+                symbolsChecked: checkedSymbols,
+                approvalStatus: "pending_verification",
+                licenseVerified: false,
+                batchMode,
+                payloadType: "redacted_parsed_or_safe_text",
+                isByteIdenticalHttpRaw: false,
+                expectedSessionDate: expectedDate,
+                sessionDateReferenceStatus,
+                expectedSessionDatePassed,
+                expectedSessionDateCheck,
+                expectedSessionDateStatus,
+                processingCompleted: true,
+                dataConsistencyPassed,
+                batchVerificationPassed,
+                gateCEligible,
+                verificationPassed,
+                coverage: `${passCount}/${symbols.length}`,
+                coverageCheck,
+                sessionDateConsistent,
+                sameSessionDateCheck: sessionDateConsistent,
+                counts: {
+                  pass: passCount,
+                  missingData: results.filter((r) => r.status === "MISSING_DATA").length,
+                  apiError: results.filter((r) => r.status === "API_ERROR").length,
+                  httpError: results.filter((r) => r.status === "HTTP_ERROR").length,
+                  invalidResponse: results.filter((r) => r.status === "INVALID_RESPONSE").length,
+                  networkError: results.filter((r) => r.status === "NETWORK_ERROR").length
+                },
+                sessionDates: dates,
+                rawResponsesSha256: rawHash,
+                results
+              };
+
+              const reportJson = JSON.stringify(report, null, 2);
+              writeAtomic("price-verification-report.json", reportJson);
+              const reportHash = crypto.createHash("sha256").update(fs.readFileSync("price-verification-report.json")).digest("hex");
+              writeAtomic("checksums.sha256", `${reportHash}  price-verification-report.json\n${rawHash}  price-raw-responses.json\n`);
+
+              if (process.env.GITHUB_STEP_SUMMARY) {
+                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+                  "## Gate C Summary",
+                  "",
+                  `- Batch Mode: ${batchMode}`,
+                  `- Passed Symbols: ${passCount}/${symbols.length}`,
+                  `- Expected Session Date: ${expectedDate || "UNCONFIGURED"} (${expectedSessionDateStatus})`,
+                  `- Data Consistency: ${dataConsistencyPassed}`,
+                  `- Batch Verification: ${batchVerificationPassed}`,
+                  `- Gate C Eligibility: ${gateCEligible}`,
+                  `- Verification Passed: ${verificationPassed}`,
+                  "",
+                ].join("\n"), "utf8");
+              }
+
+              console.log(reportJson);
+              if (batchMode === "full15") {
+                if (!gateCEligible) {
+                  process.exitCode = 1;
+                }
+              } else if (!batchVerificationPassed) {
+                process.exitCode = 1;
+              }
+            }
+
+            main().catch((err) => {
+              console.error(`Unexpected verification failure: ${redactString(err?.message || String(err))}`);
+              process.exitCode = 1;
+            });
+          '
+
+      - name: Check Artifact Presence (Completeness Only)
+        if: always()
+        run: |
+          REQUIRED_FILES="price-verification-report.json price-raw-responses.json checksums.sha256"
+          MISSING=0
+          {
+            echo "### Gate C Artifact Completeness (Presence Check Only — Not Integrity Verification)"
+            for f in $REQUIRED_FILES; do
+              if [ -s "$f" ]; then
+                echo "- [x] \`$f\` (present, non-empty)"
+              else
+                echo "- [ ] \`$f\` (MISSING or empty)"
+                MISSING=1
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$MISSING" -ne 0 ]; then
+            echo "Artifact completeness check failed: one or more required files are missing."
+            exit 1
+          fi
+
+      - name: Upload Price Verification Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: price-verification-report
+          path: |
+            price-verification-report.json
+            price-raw-responses.json
+            checksums.sha256
