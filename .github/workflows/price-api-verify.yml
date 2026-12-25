@@ -11,10 +11,17 @@ on:
         options:
           - sample3
           - full15
+      expected_session_date:
+        description: "Optional YYYY-MM-DD expected trading date"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   verify-price-api:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,123 +35,139 @@ jobs:
         env:
           ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
           BATCH_MODE: ${{ inputs.batch_mode }}
+          EXPECTED_SESSION_DATE: ${{ inputs.expected_session_date }}
         run: |
           node -e '
             const fs = require("fs");
             const crypto = require("crypto");
-            const fallback15 = [
-              "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA",
-              "META", "TSLA", "BRK.B", "JPM", "V",
-              "UNH", "XOM", "LLY", "QQQ", "SPY"
-            ];
-            let universe = fallback15;
-            try {
-              const cfg = JSON.parse(fs.readFileSync("arena/config/season2.config.json", "utf8"));
-              const cand = cfg.universe || cfg.symbols || cfg.tickers || cfg.priceSources?.symbols;
-              if (Array.isArray(cand) && cand.length > 0) universe = cand;
-            } catch (_) {}
 
-            const symbols = process.env.BATCH_MODE === "sample3" ? universe.slice(0, 3) : universe;
             const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-            const apiKey = process.env.ALPHAVANTAGE_API_KEY;
-            if (!apiKey) {
-              console.error("Missing ALPHAVANTAGE_API_KEY secret");
-              process.exit(1);
+            const rawApiKey = process.env.ALPHAVANTAGE_API_KEY || "";
+            const normalizedApiKey = rawApiKey.trim();
+
+            const EXPECTED_UNIVERSE = [
+              "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA",
+              "META", "TSLA", "AVGO", "PLTR", "VST",
+              "AMD", "COIN", "MSTR", "QQQ", "VOO"
+            ];
+
+            function normalizeKeyName(key) {
+              return String(key ?? "").toLowerCase().replace(/[_-]/g, "");
             }
 
-            (async () => {
-              const results = [];
-              const rawResponses = {};
+            const SENSITIVE_KEYS = new Set([
+              "apikey",
+              "xapikey",
+              "authorization",
+              "proxyauthorization",
+              "accesstoken",
+              "refreshtoken",
+              "clientsecret",
+              "token",
+              "secret",
+              "password"
+            ]);
 
-              for (let i = 0; i < symbols.length; i++) {
-                const sym = symbols[i];
-                const url = `https://www.alphavantage.co/query?function=TIME_SERIES_DAILY&symbol=${encodeURIComponent(sym)}&outputsize=compact&apikey=${apiKey}`;
-                try {
-                  const res = await fetch(url);
-                  const data = await res.json();
-                  rawResponses[sym] = { httpStatus: res.status, payload: data };
+            function buildSecretVariants(secret) {
+              const variants = new Set();
+              if (!secret) return variants;
+              variants.add(secret);
+              try { variants.add(encodeURIComponent(secret)); } catch (_) {}
+              try { variants.add(encodeURIComponent(encodeURIComponent(secret))); } catch (_) {}
+              try { variants.add(secret.replace(/ /g, "+")); } catch (_) {}
+              try { variants.add(JSON.stringify(secret).slice(1, -1)); } catch (_) {}
+              return variants;
+            }
 
-                  if (data.Note || data.Information || data["Error Message"]) {
-                    results.push({
-                      symbol: sym,
-                      status: "API_ERROR",
-                      message: data.Note || data.Information || data["Error Message"]
-                    });
-                  } else if (!data["Time Series (Daily)"]) {
-                    results.push({
-                      symbol: sym,
-                      status: "MISSING_DATA",
-                      message: "Time Series (Daily) field missing"
-                    });
-                  } else {
-                    const dates = Object.keys(data["Time Series (Daily)"]).sort().reverse();
-                    const latestDate = dates[0];
-                    const bar = data["Time Series (Daily)"][latestDate];
-                    if (!bar || !bar["1. open"] || !bar["4. close"]) {
-                      results.push({
-                        symbol: sym,
-                        status: "MISSING_DATA",
-                        sessionDate: latestDate,
-                        message: "Open or Close value missing"
-                      });
-                    } else {
-                      results.push({
-                        symbol: sym,
-                        status: "PASS",
-                        sessionDate: latestDate,
-                        open: bar["1. open"],
-                        high: bar["2. high"],
-                        low: bar["3. low"],
-                        close: bar["4. close"],
-                        volume: bar["5. volume"]
-                      });
-                    }
-                  }
-                } catch (err) {
-                  rawResponses[sym] = { error: err.message };
-                  results.push({ symbol: sym, status: "API_ERROR", message: err.message });
-                }
-                if (i < symbols.length - 1) await delay(15000);
+            const secretVariants = [
+              ...new Set([
+                ...buildSecretVariants(rawApiKey),
+                ...buildSecretVariants(normalizedApiKey)
+              ])
+            ].filter(Boolean);
+
+            function redactString(value) {
+              let out = String(value ?? "");
+              for (const v of secretVariants) {
+                if (out.includes(v)) out = out.split(v).join("[REDACTED]");
               }
+              out = out.replace(/([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|token)=)[^&\s"]+/gi, "$1[REDACTED]");
+              out = out.replace(/(Bearer\s+)[A-Za-z0-9._\-~+/=]+/gi, "$1[REDACTED]");
+              out = out.replace(/("(?:api[_-]?key|apikey|x-api-key|authorization|proxy-authorization|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret|password)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2");
+              return out;
+            }
 
-              fs.writeFileSync("price-raw-responses.json", JSON.stringify(rawResponses, null, 2));
-              const rawHash = crypto.createHash("sha256").update(fs.readFileSync("price-raw-responses.json")).digest("hex");
+            function redactObjectRecursive(value, seen = new WeakSet()) {
+              if (value === null || value === undefined) return value;
+              if (typeof value === "string") return redactString(value);
+              if (typeof value === "number" || typeof value === "boolean") return value;
+              if (typeof value === "bigint") return redactString(value.toString());
+              if (Array.isArray(value)) {
+                return value.map((item) => redactObjectRecursive(item, seen));
+              }
+              if (typeof value === "object") {
+                if (seen.has(value)) return "[CIRCULAR]";
+                seen.add(value);
+                const out = {};
+                for (const [k, v] of Object.entries(value)) {
+                  if (SENSITIVE_KEYS.has(normalizeKeyName(k))) {
+                    out[k] = "[REDACTED]";
+                  } else {
+                    out[k] = redactObjectRecursive(v, seen);
+                  }
+                }
+                return out;
+              }
+              return redactString(String(value));
+            }
 
-              const passCount = results.filter((r) => r.status === "PASS").length;
-              const missingCount = results.filter((r) => r.status === "MISSING_DATA").length;
-              const apiErrorCount = results.filter((r) => r.status === "API_ERROR").length;
-              const dates = [...new Set(results.filter((r) => r.status === "PASS").map((r) => r.sessionDate))];
+            function buildSafeAuditPayload({ data, rawText }) {
+              if (data !== null && data !== undefined) {
+                return redactObjectRecursive(data);
+              }
+              return redactString(rawText);
+            }
 
-              const report = {
-                verifiedAt: new Date().toISOString(),
-                provider: "Alpha Vantage",
-                endpoint: "TIME_SERIES_DAILY",
-                approvalStatus: "pending_verification",
-                licenseVerified: false,
-                batchMode: process.env.BATCH_MODE,
-                coverage: `${passCount}/${symbols.length}`,
-                counts: { pass: passCount, missingData: missingCount, apiError: apiErrorCount },
-                sameSessionDateCheck: dates.length === 1 && passCount === symbols.length,
-                sessionDates: dates,
-                rawResponsesSha256: rawHash,
-                results
-              };
+            function writeAtomic(targetPath, content) {
+              const tmpPath = `${targetPath}.tmp.${process.pid}`;
+              fs.writeFileSync(tmpPath, content);
+              fs.renameSync(tmpPath, targetPath);
+            }
 
-              fs.writeFileSync("price-verification-report.json", JSON.stringify(report, null, 2));
-              const reportHash = crypto.createHash("sha256").update(fs.readFileSync("price-verification-report.json")).digest("hex");
-              fs.writeFileSync("checksums.sha256", `${reportHash}  price-verification-report.json\n${rawHash}  price-raw-responses.json\n`);
+            function isValidDate(value) {
+              if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+              const d = new Date(`${value}T00:00:00Z`);
+              return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+            }
 
-              console.log(JSON.stringify(report, null, 2));
-              if (passCount !== symbols.length || !report.sameSessionDateCheck) process.exit(1);
-            })();
-          '
+            function isValidNumericField(value) {
+              if (typeof value !== "string") return false;
+              const trimmed = value.trim();
+              if (trimmed === "") return false;
+              const decimalPattern = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+              if (!decimalPattern.test(trimmed)) return false;
+              return Number.isFinite(Number(trimmed));
+            }
 
-      - name: Upload Price Verification Artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: price-verification-report
-          path: |
-            price-verification-report.json
-            price-raw-responses.json
-            checksums.sha256
+            function buildAlphaVantageUrl(sym, apiKey) {
+              const url = new URL("https://www.alphavantage.co/query");
+              url.searchParams.set("function", "TIME_SERIES_DAILY");
+              url.searchParams.set("symbol", sym);
+              url.searchParams.set("outputsize", "compact");
+              url.searchParams.set("apikey", apiKey);
+              return url;
+            }
+
+            function isTransientApiMessage(msg) {
+              const text = String(msg || "").toLowerCase();
+              return (
+                text.includes("rate limit") ||
+                text.includes("frequency") ||
+                text.includes("burst") ||
+                text.includes("temporarily") ||
+                text.includes("try again") ||
+                text.includes("call volume")
+              );
+            }
+
+            function classifyResponse
